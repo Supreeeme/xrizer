@@ -307,17 +307,30 @@ impl vr::IVRCompositor029_Interface for Compositor {
     fn GetPosesForFrame(
         &self,
         _unPosePredictionID: u32,
-        _pPoseArray: *mut vr::TrackedDevicePose_t,
-        _unPoseArrayCount: u32,
+        pPoseArray: *mut vr::TrackedDevicePose_t,
+        unPoseArrayCount: u32,
     ) -> vr::EVRCompositorError {
-        todo!()
+        // We don't keep per-frame pose history, so hand out the latest poses regardless of the
+        // prediction ID. Half-Life: Alyx calls this every frame.
+        if pPoseArray.is_null() || unPoseArrayCount == 0 {
+            return vr::EVRCompositorError::RequestFailed;
+        }
+        self.GetLastPoses(pPoseArray, unPoseArrayCount, std::ptr::null_mut(), 0)
     }
     fn GetLastPosePredictionIDs(
         &self,
-        _pRenderPosePredictionID: *mut u32,
-        _pGamePosePredictionID: *mut u32,
+        pRenderPosePredictionID: *mut u32,
+        pGamePosePredictionID: *mut u32,
     ) -> vr::EVRCompositorError {
-        crate::warn_unimplemented!("GetLastPosePredictionIDs");
+        // Report the frame index so the ID changes every frame instead of leaving the outputs
+        // unwritten. GetPosesForFrame ignores the ID anyway.
+        let index = self.metrics.index.load(Ordering::Relaxed);
+        if !pRenderPosePredictionID.is_null() {
+            unsafe { pRenderPosePredictionID.write(index) };
+        }
+        if !pGamePosePredictionID.is_null() {
+            unsafe { pGamePosePredictionID.write(index) };
+        }
         vr::EVRCompositorError::None
     }
     fn GetCompositorBenchmarkResults(
@@ -1603,6 +1616,29 @@ mod tests {
             let session = self.comp.openxr.session_data.get().session.as_raw();
             assert_eq!(fakexr::session_frame_state(session), state);
         }
+    }
+
+    #[test]
+    fn get_poses_for_frame_and_prediction_ids() {
+        let f = Fixture::new();
+        assert_eq!(f.wait_get_poses(), None);
+
+        let mut render_id = u32::MAX;
+        let mut game_id = u32::MAX;
+        assert_eq!(
+            f.comp
+                .GetLastPosePredictionIDs(&mut render_id, &mut game_id),
+            None
+        );
+        assert_ne!(render_id, u32::MAX, "prediction ID was not written");
+        assert_eq!(render_id, game_id);
+
+        // Must not panic (was todo!()). The fake runtime can't locate the HMD, so only check
+        // argument handling here.
+        assert_eq!(
+            f.comp.GetPosesForFrame(render_id, std::ptr::null_mut(), 1),
+            RequestFailed
+        );
     }
 
     #[test]
