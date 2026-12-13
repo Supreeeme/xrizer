@@ -127,6 +127,9 @@ impl IVRClientCore003_Interface for ClientCore {
         application_type: vr::EVRApplicationType,
         startup_info: *const c_char,
     ) -> vr::EVRInitError {
+        // TODO: Allow vr::EVRApplicationType::RuntimeInformation too. Proton does not yet
+        // use that application type, so everything still works fine, but for some reason
+        // the enum entry is not present even though we include the header
         if !matches!(
             application_type,
             vr::EVRApplicationType::Scene // Standard apps

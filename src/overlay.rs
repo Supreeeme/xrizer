@@ -20,7 +20,7 @@ pub const SKYBOX_Z_ORDER: i64 = -1;
 #[derive(macros::InterfaceImpl)]
 #[interface = "IVROverlay"]
 #[versions(
-    028, 027, 026, 025, 024, 021, 020, 019, 018, 017, 016, 014, 013, 012, 011, 010, 007
+    029, 028, 027, 026, 025, 024, 021, 020, 019, 018, 017, 016, 014, 013, 012, 011, 010, 007
 )]
 pub struct OverlayMan {
     vtables: Vtables,
@@ -624,7 +624,7 @@ macro_rules! get_overlay {
     };
 }
 
-impl vr::IVROverlay028_Interface for OverlayMan {
+impl vr::IVROverlay029_Interface for OverlayMan {
     fn CreateOverlay(
         &self,
         key: *const c_char,
@@ -1403,6 +1403,18 @@ impl vr::IVROverlay028_Interface for OverlayMan {
             map.remove(&overlay.key);
         }
         vr::EVROverlayError::None
+    }
+
+    fn WaitLatchSync(&self, _: u32) -> vr::EVROverlayError {
+        todo!()
+    }
+
+    fn GetOverlayLatchedTexture(
+        &self,
+        _: vr::VROverlayHandle_t,
+        _: *mut vr::SharedTextureHandle_t,
+    ) -> vr::EVROverlayError {
+        todo!()
     }
 }
 

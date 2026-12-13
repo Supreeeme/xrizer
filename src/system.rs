@@ -307,7 +307,7 @@ impl vr::IVRSystem026_Interface for System {
         false
     }
     fn GetRuntimeVersion(&self) -> *const std::os::raw::c_char {
-        static VERSION: &CStr = c"2.15.6";
+        static VERSION: &CStr = c"2.18.4";
         VERSION.as_ptr()
     }
     fn SetSDKVersion(&self, _: u32, _: u32, _: u32) -> vr::EVRInitError {
