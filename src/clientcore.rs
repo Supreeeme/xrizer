@@ -195,8 +195,10 @@ impl IVRClientCore003_Interface for ClientCore {
         self.interface_store.lock().unwrap().clear();
 
         let mut openxr = self.openxr.write().unwrap();
-        assert_eq!(Arc::strong_count(openxr.as_ref().unwrap()), 1);
-        openxr.take();
+        if openxr.is_some() {
+            assert_eq!(Arc::strong_count(openxr.as_ref().unwrap()), 1);
+            openxr.take();
+        }
     }
     fn GetIDForVRInitError(&self, _: vr::EVRInitError) -> *const c_char {
         std::ptr::null()
@@ -215,12 +217,17 @@ impl IVRClientCore003_Interface for ClientCore {
         let interface = unsafe { CStr::from_ptr(name_and_version) };
         debug!("requested interface {interface:?}");
 
-        if !error.is_null() {
-            unsafe { *error = vr::EVRInitError::None };
+        if let Some(error) = unsafe { error.as_mut() } {
+            *error = vr::EVRInitError::None;
         }
 
         let openxr = self.openxr.read().unwrap();
-        let openxr = openxr.as_ref().unwrap();
+        let Some(openxr) = openxr.as_ref() else {
+            if let Some(error) = unsafe { error.as_mut() } {
+                *error = vr::EVRInitError::Init_HmdNotFound;
+            }
+            return std::ptr::null_mut();
+        };
 
         self.try_interface(interface, |injector| System::new(openxr.clone(), injector))
             .or_else(|| {
@@ -243,6 +250,9 @@ impl IVRClientCore003_Interface for ClientCore {
             .or_else(|| self.try_interface(interface, |_| UnknownInterfaces::default()))
             .unwrap_or_else(|| {
                 warn!("app requested unknown interface {interface:?}");
+                if let Some(error) = unsafe { error.as_mut() } {
+                    *error = vr::EVRInitError::Init_InterfaceNotFound;
+                }
                 std::ptr::null_mut()
             })
     }
