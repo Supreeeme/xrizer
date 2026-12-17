@@ -343,10 +343,10 @@ impl vr::IVRCompositor029_Interface for Compositor {
         false
     }
     fn IsMotionSmoothingSupported(&self) -> bool {
-        todo!()
+        false
     }
     fn IsMotionSmoothingEnabled(&self) -> bool {
-        todo!()
+        false
     }
     fn SubmitExplicitTimingData(&self) -> vr::EVRCompositorError {
         if *self.timing_mode.lock().unwrap() == vr::EVRCompositorTimingMode::Implicit {
@@ -571,19 +571,29 @@ impl vr::IVRCompositor029_Interface for Compositor {
     ) {
         crate::warn_unimplemented!("FadeToColor");
     }
-    fn GetCumulativeStats(
-        &self,
-        _pStats: *mut vr::Compositor_CumulativeStats,
-        _nStatsSizeInBytes: u32,
-    ) {
-        todo!()
+    fn GetCumulativeStats(&self, stats: *mut vr::Compositor_CumulativeStats, size: u32) {
+        if stats.is_null() {
+            return;
+        }
+        let frames = self.metrics.index.load(Ordering::Relaxed);
+        let ours = vr::Compositor_CumulativeStats {
+            m_nNumFramePresents: frames,
+            m_nNumFrameSubmits: frames,
+            ..Default::default()
+        };
+        // Older SDKs pass a shorter struct.
+        let len = (size as usize).min(std::mem::size_of_val(&ours));
+        unsafe { std::ptr::copy_nonoverlapping((&raw const ours).cast::<u8>(), stats.cast(), len) };
     }
     fn GetFrameTimeRemaining(&self) -> f32 {
         crate::warn_unimplemented!("GetFrameTimeRemaining");
         0.0
     }
-    fn GetFrameTimings(&self, _pTiming: *mut vr::Compositor_FrameTiming, _nFrames: u32) -> u32 {
-        todo!()
+    fn GetFrameTimings(&self, timing: *mut vr::Compositor_FrameTiming, frames: u32) -> u32 {
+        // Only the latest frame is kept, so that is the one row we can give.
+        let ok =
+            frames > 0 && <Self as vr::IVRCompositor029_Interface>::GetFrameTiming(self, timing, 0);
+        ok as u32
     }
     fn GetFrameTiming(&self, timing: *mut vr::Compositor_FrameTiming, _frames_ago: u32) -> bool {
         if timing.is_null() || !timing.is_aligned() {
@@ -2012,5 +2022,37 @@ mod tests {
         assert_eq!(overlays.ShowOverlay(overlay), vr::EVROverlayError::None);
         f.comp.PostPresentHandoff();
         f.check_frame_state(fakexr::FrameState::Ended);
+    }
+
+    #[test]
+    fn frame_timings_and_cumulative_stats() {
+        let f = Fixture::new();
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+        f.comp.PostPresentHandoff();
+
+        let mut timings = [vr::Compositor_FrameTiming {
+            m_nSize: std::mem::size_of::<vr::Compositor_FrameTiming>() as u32,
+            ..Default::default()
+        }; 2];
+        assert_eq!(f.comp.GetFrameTimings(timings.as_mut_ptr(), 0), 0);
+        assert_eq!(f.comp.GetFrameTimings(timings.as_mut_ptr(), 2), 1);
+        assert_eq!({ timings[0].m_nFrameIndex }, 1);
+
+        let mut stats = vr::Compositor_CumulativeStats::default();
+        f.comp
+            .GetCumulativeStats(&mut stats, size_of_val(&stats) as u32);
+        assert_eq!(stats.m_nNumFramePresents, 1);
+
+        // An older, shorter struct must not be written past its end.
+        let mut stats = vr::Compositor_CumulativeStats {
+            m_nNumDroppedFrames: 7,
+            ..Default::default()
+        };
+        let size = offset_of!(vr::Compositor_CumulativeStats, m_nNumDroppedFrames) as u32;
+        f.comp.GetCumulativeStats(&mut stats, size);
+        assert_eq!(stats.m_nNumFramePresents, 1);
+        assert_eq!(stats.m_nNumDroppedFrames, 7);
     }
 }
