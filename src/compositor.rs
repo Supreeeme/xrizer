@@ -15,7 +15,7 @@ use openxr as xr;
 use std::mem::offset_of;
 use std::sync::{
     Arc, Mutex, Once,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use std::time::Instant;
 use std::{ffi::c_char, ops::Deref};
@@ -35,6 +35,8 @@ pub struct Compositor {
     system: Injected<System>,
     /// Stores the backend data in between session restarts.
     tmp_backend: Mutex<Option<AnyTempBackendData>>,
+    /// Last state requested through FadeGrid, reported by GetCurrentGridAlpha.
+    grid_faded_in: AtomicBool,
     overlays: Injected<OverlayMan>,
     metrics: FrameMetrics,
     timing_mode: Mutex<vr::EVRCompositorTimingMode>,
@@ -87,6 +89,7 @@ impl Compositor {
             input: injector.inject(),
             system: injector.inject(),
             tmp_backend: Mutex::default(),
+            grid_faded_in: AtomicBool::new(false),
             overlays: injector.inject(),
             metrics: FrameMetrics {
                 system_start: Instant::now(),
@@ -536,9 +539,17 @@ impl vr::IVRCompositor029_Interface for Compositor {
         }
     }
     fn GetCurrentGridAlpha(&self) -> f32 {
-        0.0
+        // No fade animation, so the grid is fully faded in or out as soon as FadeGrid asks.
+        // Half-Life: Alyx waits for this to reach 1.0 after FadeGrid(true) on its loading
+        // screen; always answering 0.0 left it behind a black screen forever.
+        if self.grid_faded_in.load(Ordering::Relaxed) {
+            1.0
+        } else {
+            0.0
+        }
     }
     fn FadeGrid(&self, _fSeconds: f32, bFadeGridIn: bool) {
+        self.grid_faded_in.store(bFadeGridIn, Ordering::Relaxed);
         #[macros::any_graphics(DynFrameController)]
         fn set_fade_grid<G: GraphicsBackend + 'static>(
             ctrl: &mut FrameController<G>,
@@ -1603,6 +1614,16 @@ mod tests {
             let session = self.comp.openxr.session_data.get().session.as_raw();
             assert_eq!(fakexr::session_frame_state(session), state);
         }
+    }
+
+    #[test]
+    fn grid_alpha_follows_fade_grid() {
+        let f = Fixture::new();
+        assert_eq!(f.comp.GetCurrentGridAlpha(), 0.0);
+        f.comp.FadeGrid(0.5, true);
+        assert_eq!(f.comp.GetCurrentGridAlpha(), 1.0);
+        f.comp.FadeGrid(0.5, false);
+        assert_eq!(f.comp.GetCurrentGridAlpha(), 0.0);
     }
 
     #[test]
