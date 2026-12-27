@@ -37,6 +37,10 @@ pub struct Compositor {
     tmp_backend: Mutex<Option<AnyTempBackendData>>,
     overlays: Injected<OverlayMan>,
     metrics: FrameMetrics,
+    /// The poses of the last frames handed out, for GetPosesForFrame to answer from.
+    recent_poses: Mutex<Vec<FramePoses>>,
+    /// The pose prediction ID of the poses WaitGetPoses last handed out.
+    last_pose_id: AtomicU32,
     timing_mode: Mutex<vr::EVRCompositorTimingMode>,
     frame_state: Mutex<FrameState>,
     focused: Once,
@@ -73,6 +77,19 @@ struct FrameMetrics {
     time: AtomicF64,
 }
 
+/// The poses WaitGetPoses gave for a recent frame, by pose prediction ID: what GetPosesForFrame
+/// hands back for a frame the runtime already predicted.
+struct FramePoses {
+    id: u32,
+    poses: Vec<vr::TrackedDevicePose_t>,
+}
+
+impl FramePoses {
+    /// How many frames' poses are kept, bounding both memory and the IDs answerable from
+    /// records.
+    const MAX_RECENT: usize = 16;
+}
+
 struct TempBackendData<G: GraphicsBackend> {
     backend: G,
     swapchain_create_info: Option<xr::SwapchainCreateInfo<G::Api>>,
@@ -93,6 +110,8 @@ impl Compositor {
                 index: 0.into(),
                 time: 0.0.into(),
             },
+            recent_poses: Mutex::default(),
+            last_pose_id: 0.into(),
             timing_mode: vr::EVRCompositorTimingMode::Implicit.into(),
             frame_state: FrameState::Submitted.into(),
             focused: Once::new(),
@@ -119,10 +138,7 @@ impl Compositor {
         }
 
         let (display_time, display_period) = ctrl.with_any_graphics_mut::<wait_frame>(());
-        self.openxr.display_time.set(display_time);
-        self.openxr
-            .display_period_nanos
-            .store(display_period, Ordering::Relaxed);
+        self.openxr.set_frame_timing(display_time, display_period);
     }
 
     fn maybe_begin_frame(&self, session_data: &SessionData) {
@@ -306,18 +322,88 @@ impl openxr_data::Compositor for Compositor {
 impl vr::IVRCompositor029_Interface for Compositor {
     fn GetPosesForFrame(
         &self,
-        _unPosePredictionID: u32,
-        _pPoseArray: *mut vr::TrackedDevicePose_t,
-        _unPoseArrayCount: u32,
+        unPosePredictionID: u32,
+        pPoseArray: *mut vr::TrackedDevicePose_t,
+        unPoseArrayCount: u32,
     ) -> vr::EVRCompositorError {
-        todo!()
+        // A frame the runtime already predicted: the poses WaitGetPoses gave for it.
+        {
+            let kept = self.recent_poses.lock().unwrap();
+            if let Some(frame) = kept
+                .iter()
+                .find(|frame| frame.id != 0 && frame.id == unPosePredictionID)
+            {
+                if !pPoseArray.is_null() {
+                    let copied = std::cmp::min(unPoseArrayCount as usize, frame.poses.len());
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(frame.poses.as_ptr(), pPoseArray, copied);
+                        std::ptr::write_bytes(
+                            pPoseArray.add(copied),
+                            0,
+                            (unPoseArrayCount as usize - copied)
+                                * std::mem::size_of::<vr::TrackedDevicePose_t>(),
+                        );
+                    }
+                }
+                return vr::EVRCompositorError::None;
+            }
+        }
+        // A frame to come, a few display periods ahead: the poses predicted for its display.
+        let last = self.last_pose_id.load(Ordering::Relaxed);
+        let ahead = if last != 0 {
+            unPosePredictionID.wrapping_sub(last) as i32
+        } else {
+            0
+        };
+        let frame_slot = self.openxr.current_frame_id();
+        if ahead > 0 && (ahead as usize) <= FramePoses::MAX_RECENT && frame_slot != 0 {
+            // The whole display periods from the frame in flight's slot to this one's, added to
+            // its predicted display time: when this frame shows, as OpenComposite's
+            // SecondsToSlot computes.
+            let ahead_slots = unPosePredictionID.wrapping_sub(frame_slot) as i32;
+            let period_nanos = self.openxr.display_period_nanos.load(Ordering::Relaxed);
+            let target_nanos = self
+                .openxr
+                .display_time
+                .get()
+                .as_nanos()
+                .saturating_add((ahead_slots as i64).saturating_mul(period_nanos));
+            let mut poses = vec![vr::TrackedDevicePose_t::default(); unPoseArrayCount as usize];
+            self.input
+                .force(|_| Input::new(self.openxr.clone()))
+                .get_poses(&mut poses, None, Some(xr::Time::from_nanos(target_nanos)));
+            if !pPoseArray.is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        poses.as_ptr(),
+                        pPoseArray,
+                        unPoseArrayCount as usize,
+                    );
+                }
+            }
+            return vr::EVRCompositorError::None;
+        }
+        vr::EVRCompositorError::IndexOutOfRange
     }
     fn GetLastPosePredictionIDs(
         &self,
-        _pRenderPosePredictionID: *mut u32,
-        _pGamePosePredictionID: *mut u32,
+        pRenderPosePredictionID: *mut u32,
+        pGamePosePredictionID: *mut u32,
     ) -> vr::EVRCompositorError {
-        crate::warn_unimplemented!("GetLastPosePredictionIDs");
+        // The render and game poses come from the same WaitGetPoses, so both IDs are the last
+        // recorded frame's, counting display periods like SteamVR's.
+        let id = self.last_pose_id.load(Ordering::Relaxed);
+        if !pRenderPosePredictionID.is_null() {
+            unsafe {
+                pRenderPosePredictionID.write(id);
+            }
+        }
+
+        if !pGamePosePredictionID.is_null() {
+            unsafe {
+                pGamePosePredictionID.write(id);
+            }
+        }
         vr::EVRCompositorError::None
     }
     fn GetCompositorBenchmarkResults(
@@ -852,7 +938,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
         };
         self.input
             .force(|_| Input::new(self.openxr.clone()))
-            .get_poses(render_poses, None);
+            .get_poses(render_poses, None, None);
 
         // Not entirely sure how the game poses are supposed to differ from the render poses,
         // but a lot of games use the game pose array for controller positions.
@@ -907,12 +993,35 @@ impl vr::IVRCompositor029_Interface for Compositor {
             input.frame_start_update();
         }
 
-        self.GetLastPoses(
+        let result = self.GetLastPoses(
             render_pose_array,
             render_pose_count,
             game_pose_array,
             game_pose_count,
-        )
+        );
+        if !render_pose_array.is_null() && render_pose_count > 0 {
+            // The frame's ID counts display periods, matching the slots GetPosesForFrame asks
+            // by. Before the runtime has reported any timing, IDs still advance one per frame.
+            let frame_id = self.openxr.current_frame_id();
+            let last = self.last_pose_id.load(Ordering::Relaxed);
+            let id = if frame_id != 0
+                && (last == 0 || frame_id.wrapping_sub(last) as i32 > 0)
+            {
+                frame_id
+            } else {
+                last.wrapping_add(1)
+            };
+            self.last_pose_id.store(id, Ordering::Relaxed);
+            let poses = unsafe {
+                std::slice::from_raw_parts(render_pose_array, render_pose_count as usize).to_vec()
+            };
+            let mut kept = self.recent_poses.lock().unwrap();
+            kept.push(FramePoses { id, poses });
+            if kept.len() > FramePoses::MAX_RECENT {
+                kept.remove(0);
+            }
+        }
+        result
     }
 
     fn GetTrackingSpace(&self) -> vr::ETrackingUniverseOrigin {

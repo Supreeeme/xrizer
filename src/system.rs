@@ -837,6 +837,7 @@ impl vr::IVRSystem026_Interface for System {
             .get_poses(
                 unsafe { std::slice::from_raw_parts_mut(pose_array, pose_count as usize) },
                 Some(origin),
+                None,
             );
     }
     fn SetDisplayVisibility(&self, _: bool) -> bool {
