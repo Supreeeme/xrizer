@@ -85,17 +85,14 @@ pub struct TrackedDevice {
 }
 
 fn get_hmd_pose(
-    xr_data: &OpenXrData<impl crate::openxr_data::Compositor>,
+    time: xr::Time,
     session_data: &SessionData,
     origin: vr::ETrackingUniverseOrigin,
 ) -> Option<vr::TrackedDevicePose_t> {
     let (location, velocity) = {
         session_data
             .view_space
-            .relate(
-                session_data.get_space_for_origin(origin),
-                xr_data.display_time.get(),
-            )
+            .relate(session_data.get_space_for_origin(origin), time)
             .ok()?
     };
 
@@ -103,7 +100,7 @@ fn get_hmd_pose(
 }
 
 fn get_controller_pose(
-    xr_data: &OpenXrData<impl crate::openxr_data::Compositor>,
+    time: xr::Time,
     session_data: &SessionData,
     controller: &TrackedDevice,
     origin: vr::ETrackingUniverseOrigin,
@@ -118,11 +115,8 @@ fn get_controller_pose(
     let (location, velocity) = if let Some(raw) =
         spaces.try_get_or_init_raw(&controller.profile_data, session_data, pose_data)
     {
-        raw.relate(
-            session_data.get_space_for_origin(origin),
-            xr_data.display_time.get(),
-        )
-        .ok()?
+        raw.relate(session_data.get_space_for_origin(origin), time)
+            .ok()?
     } else {
         trace!("Failed to get raw space, returning empty pose");
         (xr::SpaceLocation::default(), xr::SpaceVelocity::default())
@@ -133,7 +127,7 @@ fn get_controller_pose(
 
 #[cfg(feature = "monado")]
 fn get_generic_tracker_pose(
-    xr_data: &OpenXrData<impl crate::openxr_data::Compositor>,
+    time: xr::Time,
     session_data: &SessionData,
     tracker: &TrackedDevice,
     origin: vr::ETrackingUniverseOrigin,
@@ -143,10 +137,7 @@ fn get_generic_tracker_pose(
     };
 
     let (location, velocity) = space
-        .relate(
-            session_data.get_space_for_origin(origin),
-            xr_data.display_time.get(),
-        )
+        .relate(session_data.get_space_for_origin(origin), time)
         .ok()?;
 
     Some(vr::space_relation_to_openvr_pose(location, velocity))
@@ -173,24 +164,40 @@ impl TrackedDevice {
         xr_data: &OpenXrData<impl crate::openxr_data::Compositor>,
         session_data: &SessionData,
         origin: vr::ETrackingUniverseOrigin,
+        target: Option<xr::Time>,
     ) -> Option<vr::TrackedDevicePose_t> {
+        // A query for another time, such as the predicted display of a future frame, locates
+        // directly: the cache holds this frame's pose, which would answer every query alike.
+        if let Some(time) = target {
+            return self.locate(session_data, origin, time);
+        }
+
         let mut pose_cache = self.pose_cache.lock().unwrap();
         if let Some(pose) = *pose_cache {
             return Some(pose);
         }
 
-        *pose_cache = match self.device_type {
-            TrackedDeviceType::Hmd => get_hmd_pose(xr_data, session_data, origin),
+        *pose_cache = self.locate(session_data, origin, xr_data.display_time.get());
+
+        *pose_cache
+    }
+
+    fn locate(
+        &self,
+        session_data: &SessionData,
+        origin: vr::ETrackingUniverseOrigin,
+        time: xr::Time,
+    ) -> Option<vr::TrackedDevicePose_t> {
+        match self.device_type {
+            TrackedDeviceType::Hmd => get_hmd_pose(time, session_data, origin),
             TrackedDeviceType::Controller { .. } => {
-                get_controller_pose(xr_data, session_data, self, origin)
+                get_controller_pose(time, session_data, self, origin)
             }
             #[cfg(feature = "monado")]
             TrackedDeviceType::GenericTracker { .. } => {
-                get_generic_tracker_pose(xr_data, session_data, self, origin)
+                get_generic_tracker_pose(time, session_data, self, origin)
             }
-        };
-
-        *pose_cache
+        }
     }
 
     pub fn get_hand_skeleton(
@@ -473,6 +480,7 @@ impl<C: openxr_data::Compositor> Input<C> {
         &self,
         poses: &mut [vr::TrackedDevicePose_t],
         origin: Option<vr::ETrackingUniverseOrigin>,
+        target: Option<xr::Time>,
     ) {
         tracy_span!();
         let session_data = self.openxr.session_data.get();
@@ -487,6 +495,7 @@ impl<C: openxr_data::Compositor> Input<C> {
                         &self.openxr,
                         &session_data,
                         origin.unwrap_or(session_data.current_origin),
+                        target,
                     )
                     .unwrap_or_default();
             }
@@ -523,6 +532,7 @@ impl<C: openxr_data::Compositor> Input<C> {
             &self.openxr,
             &session_data,
             origin.unwrap_or(session_data.current_origin),
+            None,
         )
     }
 

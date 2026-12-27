@@ -10,7 +10,7 @@ use openxr as xr;
 use std::mem::ManuallyDrop;
 use std::sync::{
     RwLock,
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -42,6 +42,13 @@ pub struct OpenXrData<C: Compositor> {
     pub session_data: SessionReadGuard,
     pub display_time: AtomicXrTime,
     pub display_period_nanos: AtomicI64,
+    /// The game's frame slot, as a count of display periods (0 where unknown): the index pose
+    /// prediction IDs count in, like SteamVR's frame IDs. Advanced by [Self::set_frame_timing].
+    frame_slot: AtomicU32,
+    /// The last counted display slot and the display time it was counted at, keeping the slot
+    /// count monotonic across a change of the display's rate.
+    display_slot: AtomicU64,
+    display_slot_time: AtomicI64,
     pub enabled_extensions: xr::ExtensionSet,
 
     /// should only be externally accessed for testing
@@ -195,10 +202,71 @@ impl<C: Compositor> OpenXrData<C> {
             session_data,
             display_time: AtomicXrTime(display_time.into()), // This will get replaced on the first WaitGetPoses
             display_period_nanos: 11111111.into(), // This will get replaced on the first WaitGetPoses
+            frame_slot: 0.into(),
+            display_slot: 0.into(),
+            display_slot_time: 0.into(),
             enabled_extensions: exts,
             input: injector.inject(),
             compositor: injector.inject(),
         })
+    }
+
+    /// Records the timing of a frame the compositor waited for.
+    pub fn set_frame_timing(&self, display_time: xr::Time, display_period_nanos: i64) {
+        self.display_time.set(display_time);
+        self.display_period_nanos
+            .store(display_period_nanos, Ordering::Relaxed);
+        // The frame's ID counts display periods, as SteamVR's does, so prediction IDs stay
+        // consistent with the poses WaitGetPoses hands out. Ported from OpenLamina's XrBackend.
+        let slot = Self::next_display_slot(
+            self.display_slot.load(Ordering::Relaxed),
+            self.display_slot_time.load(Ordering::Relaxed),
+            display_time.as_nanos(),
+            display_period_nanos,
+        );
+        if slot != 0 {
+            self.display_slot.store(slot, Ordering::Relaxed);
+            self.display_slot_time.store(display_time.as_nanos(), Ordering::Relaxed);
+        }
+        self.frame_slot.store(slot as u32, Ordering::Relaxed);
+    }
+
+    /// The display slot (count of display periods) a display time falls in; 0 where the period
+    /// is unknown.
+    fn display_slot_of(display_time: i64, period: i64) -> u64 {
+        if display_time <= 1 || period <= 0 {
+            0
+        } else {
+            (display_time / period) as u64
+        }
+    }
+
+    /// The display slot of a frame after one shown at `previous_time`: the display periods
+    /// between them on, at least one, so a change of the display's rate doesn't move the count
+    /// back or far on. 0 where unknown.
+    fn next_display_slot(
+        previous: u64,
+        previous_time: i64,
+        display_time: i64,
+        period: i64,
+    ) -> u64 {
+        if display_time <= 1 || period <= 0 {
+            return 0;
+        }
+        if previous == 0 || previous_time <= 1 {
+            return Self::display_slot_of(display_time, period);
+        }
+        let periods = if display_time > previous_time {
+            (display_time - previous_time + period / 2) / period
+        } else {
+            0
+        };
+        previous + periods.max(1) as u64
+    }
+
+    /// The game's frame in flight, as a count of display periods; 0 where unknown.
+    pub fn current_frame_id(&self) -> u32 {
+        self.frame_slot.load(Ordering::Relaxed)
     }
 
     pub fn poll_events(&self) {
@@ -845,5 +913,35 @@ mod tests {
 
         drop(data); // Session must be dropped before Vulkan data.
         drop(comp);
+    }
+
+    #[test]
+    fn display_slots_count_periods_and_stay_monotonic() {
+        let period = 11_111_111; // 90 Hz
+        assert_eq!(OpenXrData::<FakeCompositor>::display_slot_of(0, period), 0);
+        assert_eq!(
+            OpenXrData::<FakeCompositor>::display_slot_of(22_222_222, period),
+            2
+        );
+        // One period on: the next slot.
+        assert_eq!(
+            OpenXrData::<FakeCompositor>::next_display_slot(2, 22_222_222, 33_333_333, period),
+            3
+        );
+        // Two periods on after a stall: two slots.
+        assert_eq!(
+            OpenXrData::<FakeCompositor>::next_display_slot(3, 33_333_333, 55_555_555, period),
+            5
+        );
+        // A backwards clock still moves at least one slot on.
+        assert_eq!(
+            OpenXrData::<FakeCompositor>::next_display_slot(5, 55_555_555, 44_444_444, period),
+            6
+        );
+        // Without a previous slot, the absolute count starts fresh.
+        assert_eq!(
+            OpenXrData::<FakeCompositor>::next_display_slot(0, 0, 66_666_666, period),
+            6
+        );
     }
 }
